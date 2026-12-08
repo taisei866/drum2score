@@ -3,7 +3,13 @@
 
 const SR = 44100, FPS = 100, HOP = 441, NFFT = 2048;
 const LABELS = [35, 38, 47, 42, 49];
-const BASE_THR = [0.22, 0.24, 0.32, 0.22, 0.30];
+// AIモデルの出力チャンネル → 大分類(lab) と 譜面上の楽器(note)
+const CHANNELS = [
+  { lab: 35, note: 35, thr: 0.22 }, { lab: 38, note: 38, thr: 0.24 }, { lab: 47, note: 50, thr: 0.32 },
+  { lab: 42, note: 42, thr: 0.22 }, { lab: 42, note: 46, thr: 0.15 }, { lab: 49, note: 51, thr: 0.22 }, { lab: 49, note: 49, thr: 0.30 },
+];
+const NCH = CHANNELS.length;
+const MERGE = { w: { 46: 2.5, 49: 1.6 }, hhRide: 0.5 };  // MDB Drums で調整
 // 譜面上の楽器（GM番号）→ 表示位置・符頭・声部
 const CLASSES = {
   35: { name: "Kick",       step: "F", oct: 4, head: null,       voice: 2 },
@@ -21,7 +27,7 @@ const SUBCLS = {"ohh":{"mu":[-0.424059,0.640425,0.901458,1.10981,-0.774768,0.574
 
 const $ = (id) => document.getElementById(id);
 const state = { act: null, nFrames: 0, energy: null, title: "", period: null, xml: null, midiEvents: null };
-let session = null, sessionBase = null, filterbank = null, osmd = null;
+let session = null, filterbank = null, osmd = null;
 
 function status(msg) { $("status").textContent = msg; }
 const tick = () => new Promise((r) => setTimeout(r, 0));
@@ -90,18 +96,13 @@ async function spectrogram(y) {
 
 // ---------- 3. AI推論（長い曲は分割して処理） ----------
 async function infer({ spec, T, nb }) {
-  // 微調整モデル（全パーツ）＋元モデル（シンバルのみ混ぜる）の2モデルで推論
-  const CH = 3000, OV = 200, CYM_MIX = 0.4;
-  const act = new Float32Array(T * 5);
+  const CH = 3000, OV = 200;
+  const act = new Float32Array(T * NCH);
   for (let s = 0; s < T; s += CH) {
     const a = Math.max(0, s - OV), b = Math.min(T, s + CH + OV);
     const input = new ort.Tensor("float32", spec.subarray(a * nb, b * nb), [1, b - a, nb, 1]);
-    const ft = (await session.run({ spec: input })).act.data;
-    const base = (await sessionBase.run({ spec: input })).act.data;
-    for (let t = s; t < Math.min(T, s + CH); t++) for (let c = 0; c < 5; c++) {
-      const i = (t - a) * 5 + c;
-      act[t * 5 + c] = c === 4 ? CYM_MIX * ft[i] + (1 - CYM_MIX) * base[i] : ft[i];
-    }
+    const out = (await session.run({ spec: input })).act.data;
+    for (let t = s; t < Math.min(T, s + CH); t++) for (let c = 0; c < NCH; c++) act[t * NCH + c] = out[(t - a) * NCH + c];
     status(`AIで打点を検出中… ${Math.round((Math.min(T, s + CH) / T) * 100)}%`); await tick();
   }
   return act;
@@ -133,17 +134,33 @@ function pickPeaks(x, thr) {
 }
 
 function detectHits(sens) {
-  const hits = [];
-  LABELS.forEach((lab, c) => {
+  const cand = [];
+  CHANNELS.forEach((ch, c) => {
     const x = new Float32Array(state.nFrames);
-    for (let t = 0; t < state.nFrames; t++) x[t] = state.act[t * 5 + c];
-    for (const t of pickPeaks(x, Math.min(0.95, BASE_THR[c] / sens))) {
+    for (let t = 0; t < state.nFrames; t++) x[t] = state.act[t * NCH + c];
+    for (const t of pickPeaks(x, Math.min(0.95, ch.thr / sens))) {
       const f = Math.round(t * FPS);
       let e = 0;
       for (let k = f; k <= Math.min(state.nFrames - 1, f + 3); k++) e = Math.max(e, state.energy[k]);
-      hits.push({ t, lab, e, ghost: false, note: lab });
+      cand.push({ t, lab: ch.lab, note: ch.note, e, ghost: false, a: x[f] });
     }
   });
+  cand.sort((p, q) => p.t - q.t);
+  // 同じ大分類（HH同士・シンバル同士）が同時に出たら、重み付きで強い方を残す
+  const W = (h) => h.a * (MERGE.w[h.note] || 1);
+  let hits = [];
+  for (const h of cand) {
+    const dup = hits.find((o) => o.lab === h.lab && Math.abs(o.t - h.t) <= 0.03);
+    if (!dup) hits.push(h); else if (W(h) > W(dup)) Object.assign(dup, h);
+  }
+  // ハイハットとライドが同時に出て、片方が明らかに弱いときは弱い方を消す（取り違えノイズ対策）
+  if (MERGE.hhRide > 0) {
+    const drop = new Set();
+    for (const h of hits) if (h.note === 51) for (const o of hits) if ((o.note === 42 || o.note === 46) && Math.abs(o.t - h.t) <= 0.03) {
+      if (h.a < o.a * MERGE.hhRide) drop.add(h); else if (o.a < h.a * MERGE.hhRide) drop.add(o);
+    }
+    hits = hits.filter((h) => !drop.has(h));
+  }
   hits.sort((a, b) => a.t - b.t);
   subclassify(hits);
   return hits.sort((a, b) => a.t - b.t);
@@ -222,8 +239,6 @@ function subclassify(hits) {
     return [...x, ...ctx.map((v) => Math.log1p(Math.abs(v)))];
   };
   const prob = (m, x) => { let z = m.b; for (let i = 0; i < x.length; i++) z += m.w[i] * ((x[i] - m.mu[i]) / m.sd[i]); return 1 / (1 + Math.exp(-z)); };
-  for (const h of byLab[42]) if (prob(SUBCLS.ohh, feats(h)) > SUBCLS.ohh.th) h.note = 46;
-  for (const h of byLab[49]) h.note = prob(SUBCLS.crash, feats(h)) > SUBCLS.crash.th ? 49 : 51;
   if (byLab[38].length >= 4) for (const h of byLab[38]) h.ghost = prob(SUBCLS.ghost, feats(h)) > SUBCLS.ghost.th;
   // タム：低域の重心で高い順に並べ、大きな切れ目で最大3グループ（ハイ / ミッド / フロア）
   const toms = byLab[47];
@@ -242,7 +257,7 @@ function subclassify(hits) {
 // ---------- 5. 拍の追跡（テンポの揺れに追従する動的計画法） ----------
 function onsetEnvelope() {
   const n = state.nFrames, o = new Float32Array(n);
-  for (let t = 0; t < n; t++) { let s = 0; for (let c = 0; c < 5; c++) s += state.act[t * 5 + c]; o[t] = s; }
+  for (let t = 0; t < n; t++) { let s = 0; for (let c = 0; c < NCH; c++) s += state.act[t * NCH + c]; o[t] = s; }
   let m = 0; for (const v of o) m += v; m /= n;
   let sd = 0; for (const v of o) sd += (v - m) ** 2; sd = Math.sqrt(sd / n) || 1;
   for (let t = 0; t < n; t++) o[t] /= sd;
@@ -391,7 +406,7 @@ function noteEl({ notes, cells, sub, voice, beam, tuplet }) {
     const head = ghost ? `<notehead parentheses="yes">${c.head || "normal"}</notehead>` : c.head ? `<notehead>${c.head}</notehead>` : "";
     return `<note>${j ? "<chord/>" : ""}<unpitched><display-step>${c.step}</display-step><display-octave>${c.oct}</display-octave></unpitched>` +
       `<duration>${dur}</duration><instrument id="P1-I${n}"/><voice>${voice}</voice><type${ghost ? ' size="cue"' : ""}>${typ}</type>${dotX}${tm}` +
-      `<stem>${stem}</stem>${head}${j ? "" : beam}${j ? "" : tup}</note>`;
+      `<stem>${stem}</stem>${head}${j ? "" : beam}${j ? "" : tup}${n === 46 ? "<notations><technical><open/></technical></notations>" : ""}</note>`;
   }).join("");
 }
 
@@ -540,7 +555,6 @@ async function handleFile(file) {
     status("準備中…（初回はAIモデルを読み込みます）");
     if (!filterbank) filterbank = await (await fetch("filterbank.json")).json();
     if (!session) session = await ort.InferenceSession.create("model.onnx", { executionProviders: ["wasm"] });
-    if (!sessionBase) sessionBase = await ort.InferenceSession.create("model_base.onnx", { executionProviders: ["wasm"] });
     status("音声を読み込み中…"); await tick();
     const y = await decode(file);
     const sp = await spectrogram(y);

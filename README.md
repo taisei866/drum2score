@@ -11,13 +11,14 @@
 ## 精度（MDB Drums 23曲・クロスバリデーションで未学習の曲に対して評価）
 | 指標 | ドラム単体 | バンド音源 |
 |---|---|---|
-| 打点検出 F値（5種） | 0.926（元モデル 0.853） | 0.832（元モデル 0.796） |
-| 譜面一致 F値（位置＋パーツ） | 0.894（元モデル 0.833） | 0.801（元モデル 0.773） |
-| ゴーストノート F値 | 0.772（元モデル 0.454） | 0.461（元モデル 0.241） |
+| 打点検出 F値（5種） | 0.922（元モデル 0.853） | 0.836（元モデル 0.796） |
+| 譜面一致 F値（位置＋パーツ） | 0.896（元モデル 0.833） | 0.808（元モデル 0.773） |
+| オープンハイハット F値 | 0.77（前版 0.62） | 0.67（前版 0.57） |
+| ゴーストノート F値 | 0.777（元モデル 0.454） | 0.468（元モデル 0.241） |
 
 ジャンル別・曲別の詳細は `EVALUATION.md` を参照してください。
 
 ## クレジットとライセンス
-- 打点判定モデル：ADTOF（M. Zehren, M. Alunno, P. Bientinesi）の PyTorch 移植版 [xavriley/ADTOF-pytorch](https://github.com/xavriley/ADTOF-pytorch) を ONNX に変換したもの（`model_base.onnx`）と、それを [MDB Drums](https://github.com/CarlSouthall/MDBDrums)（CC BY-NC-SA 4.0）で追加学習したもの（`model.onnx`）
+- 打点判定モデル：ADTOF（M. Zehren, M. Alunno, P. Bientinesi）の PyTorch 移植版 [xavriley/ADTOF-pytorch](https://github.com/xavriley/ADTOF-pytorch) を、[MDB Drums](https://github.com/CarlSouthall/MDBDrums)（CC BY-NC-SA 4.0）でクローズ/オープンHH・ライド/クラッシュを含む7パーツに追加学習し ONNX に変換したもの（`model.onnx`）
 - 元モデルが [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/) のため、本リポジトリも同ライセンス（非商用）で公開しています
 - 譜面表示：[OpenSheetMusicDisplay](https://opensheetmusicdisplay.org/)、推論：[ONNX Runtime Web](https://onnxruntime.ai/)
