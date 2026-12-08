@@ -1,0 +1,5 @@
+drum2score (c) 2026 taisei866
+Licensed under CC BY-NC-SA 4.0: https://creativecommons.org/licenses/by-nc-sa/4.0/
+
+model.onnx is derived from ADTOF by M. Zehren, M. Alunno and P. Bientinesi (CC BY-NC-SA 4.0),
+via the PyTorch port https://github.com/xavriley/ADTOF-pytorch
