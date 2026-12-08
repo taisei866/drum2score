@@ -1,7 +1,7 @@
 // drum2score web — ブラウザだけでドラム音源を譜面にする
 // 音声処理・推論・譜面化をすべてクライアント側で実行（サーバー不要）
 
-const SR = 44100, FPS = 100, HOP = 441, NFFT = 2048, SUB = 4;
+const SR = 44100, FPS = 100, HOP = 441, NFFT = 2048;
 const LABELS = [35, 38, 47, 42, 49];
 const BASE_THR = [0.22, 0.24, 0.32, 0.22, 0.30];
 const CLASSES = {
@@ -13,7 +13,7 @@ const CLASSES = {
 };
 
 const $ = (id) => document.getElementById(id);
-const state = { act: null, nFrames: 0, title: "", autoBpm: null, xml: null, midiEvents: null };
+const state = { act: null, nFrames: 0, energy: null, title: "", period: null, xml: null, midiEvents: null };
 let session = null, filterbank = null, osmd = null;
 
 function status(msg) { $("status").textContent = msg; }
@@ -61,7 +61,7 @@ async function spectrogram(y) {
   const T = 1 + Math.floor(y.length / HOP);
   const win = new Float32Array(NFFT);
   for (let n = 0; n < NFFT; n++) win[n] = 0.5 - 0.5 * Math.cos((2 * Math.PI * n) / (NFFT - 1));
-  const spec = new Float32Array(T * nb);
+  const spec = new Float32Array(T * nb), energy = new Float32Array(T);
   const re = new Float64Array(NFFT), im = new Float64Array(NFFT), mag = new Float64Array(NFFT / 2);
   for (let t = 0; t < T; t++) {
     const start = t * HOP - NFFT / 2;
@@ -74,11 +74,11 @@ async function spectrogram(y) {
     for (let b = 0; b < nb; b++) {
       const [s, w] = rows[b]; let acc = 0;
       for (let k = 0; k < w.length; k++) acc += w[k] * mag[s + k];
-      spec[t * nb + b] = Math.log10(1 + acc);
+      spec[t * nb + b] = Math.log10(1 + acc); energy[t] += spec[t * nb + b];
     }
     if (t % 2000 === 0) { status(`音を解析中… ${Math.round((t / T) * 100)}%`); await tick(); }
   }
-  return { spec, T, nb };
+  return { spec, T, nb, energy };
 }
 
 // ---------- 3. AI推論（長い曲は分割して処理） ----------
@@ -122,143 +122,282 @@ function pickPeaks(x, thr) {
 }
 
 function detectHits(sens) {
-  const hits = {};
+  const hits = [];
   LABELS.forEach((lab, c) => {
     const x = new Float32Array(state.nFrames);
     for (let t = 0; t < state.nFrames; t++) x[t] = state.act[t * 5 + c];
-    hits[lab] = pickPeaks(x, Math.min(0.95, BASE_THR[c] / sens));
+    for (const t of pickPeaks(x, Math.min(0.95, BASE_THR[c] / sens))) {
+      const f = Math.round(t * FPS);
+      let e = 0;
+      for (let k = f; k <= Math.min(state.nFrames - 1, f + 3); k++) e = Math.max(e, state.energy[k]);
+      hits.push({ t, lab, e, ghost: false });
+    }
   });
-  return hits;
-}
-
-// ---------- 5. テンポ推定と16分グリッド ----------
-function gridScore(times, period, offset) {
-  const step = period / SUB; let s = 0;
-  for (const t of times) {
-    const d = ((((t - offset) / step) % 1) + 1) % 1;
-    s += Math.cos(2 * Math.PI * d);
+  // ゴーストノート：同じ曲のスネアの中で明らかに小さい音
+  const sn = hits.filter((h) => h.lab === 38).map((h) => h.e).sort((a, b) => a - b);
+  if (sn.length >= 8) {
+    const med = sn[Math.floor(sn.length / 2)];
+    hits.forEach((h) => { if (h.lab === 38 && h.e < med * 0.8) h.ghost = true; });
   }
-  return s;
+  return hits.sort((a, b) => a.t - b.t);
 }
 
 function estimateTempo(hits) {
-  const all = Object.values(hits).flat().sort((a, b) => a - b);
-  if (all.length < 4) return { bpm: 120, offset: all[0] || 0 };
-  const strong = [...hits[35], ...hits[38]].sort((a, b) => a - b);
-  // 打点列の自己相関で拍の長さを推定（120BPM付近を優先）
-  const n = Math.ceil(all[all.length - 1] * FPS) + 1, imp = new Float32Array(n);
-  all.forEach((t) => (imp[Math.round(t * FPS)] += 1));
-  strong.forEach((t) => (imp[Math.round(t * FPS)] += 1));
-  let best = { v: -1, lag: 50 };
-  for (let lag = 30; lag <= 100; lag++) {
-    let v = 0;
-    for (let i = 0; i + lag < n; i++) v += imp[i] * (imp[i + lag] + 0.5 * (imp[i + lag - 1] || 0) + 0.5 * (imp[i + lag + 1] || 0));
-    const bpm = (60 * FPS) / lag;
-    v *= Math.exp(-0.5 * (Math.log2(bpm / 120) / 0.9) ** 2);
-    if (v > best.v) best = { v, lag };
-  }
-  // 細かく調整（±3%）＋位相合わせ
-  let res = { s: -Infinity, period: best.lag / FPS, offset: all[0] };
-  for (let f = 0.97; f <= 1.03; f += 0.001) {
-    const period = (best.lag / FPS) * f;
-    for (const off of all.slice(0, 12)) {
-      const s = gridScore(all, period, off) + gridScore(strong, period * SUB, off);
-      if (s > res.s) res = { s, period, offset: off };
+  if (hits.length < 4) return 0.5;
+  const n = Math.ceil(hits[hits.length - 1].t * FPS) + 2;
+  const mk = (f) => { const x = new Float32Array(n); hits.filter(f).forEach((h) => (x[Math.round(h.t * FPS)] += 1)); return x; };
+  const all = mk(() => true), strong = mk((h) => h.lab === 35 || h.lab === 38), snare = mk((h) => h.lab === 38 && !h.ghost);
+  const acCache = new Map();
+  const ac = (x, key, L) => { // 自己相関（小数ラグは線形補間、±1フレームの揺れを許容）
+    const k = key + ":" + L.toFixed(2);
+    if (acCache.has(k)) return acCache.get(k);
+    const l0 = Math.floor(L), fr = L - l0; let v = 0;
+    for (let i = 0; i + l0 + 2 < n; i++) {
+      if (!x[i]) continue;
+      const g = (j) => x[i + j] + 0.5 * (x[i + j - 1] + x[i + j + 1]);
+      v += x[i] * ((1 - fr) * g(l0) + fr * g(l0 + 1));
     }
+    acCache.set(k, v); return v;
+  };
+  const norm = (x, key) => ac(x, key, 0.0001) || 1;
+  let best = { v: -Infinity, L: 50 };
+  for (let L = 30; L <= 100; L += 0.5) {
+    const bpm = (60 * FPS) / L;
+    // 拍・16分の周期性＋「スネアが2拍おき」「キック/スネアが拍頭」を重視して3連解釈との取り違えを防ぐ
+    let v = ac(all, "a", L) / norm(all, "a") + 0.5 * ac(all, "a", L / 4) / norm(all, "a")
+      + ac(strong, "s", L) / norm(strong, "s") + ac(strong, "s", 2 * L) / norm(strong, "s")
+      + 2 * ac(snare, "n", 2 * L) / norm(snare, "n");
+    v *= Math.exp(-0.5 * (Math.log2(bpm / 115) / 1.0) ** 2);
+    if (v > best.v) best = { v, L };
   }
-  return { bpm: 60 / res.period, offset: res.offset };
+  return best.L / FPS;
 }
 
-function quantize(hits, bpm, offset, shift) {
-  const step = 60 / bpm / SUB;
-  const start = offset + shift * step;
-  const slots = new Map();
-  for (const [lab, ts] of Object.entries(hits)) {
-    for (const t of ts) {
-      let i = Math.round((t - start) / step);
-      if (i < 0) continue;
-      if (!slots.has(i)) slots.set(i, new Set());
-      slots.get(i).add(Number(lab));
-    }
-  }
-  return { slots, step, start };
+// ---------- 5. 拍の追跡（テンポの揺れに追従する動的計画法） ----------
+function onsetEnvelope() {
+  const n = state.nFrames, o = new Float32Array(n);
+  for (let t = 0; t < n; t++) { let s = 0; for (let c = 0; c < 5; c++) s += state.act[t * 5 + c]; o[t] = s; }
+  let m = 0; for (const v of o) m += v; m /= n;
+  let sd = 0; for (const v of o) sd += (v - m) ** 2; sd = Math.sqrt(sd / n) || 1;
+  for (let t = 0; t < n; t++) o[t] /= sd;
+  return o;
 }
 
-// ---------- 6. MusicXML 生成 ----------
-const DUR = { 1: ["16th", false], 2: ["eighth", false], 3: ["eighth", true], 4: ["quarter", false] };
+function trackBeats(periodSec, firstHit, lastHit) {
+  const o = onsetEnvelope(), n = o.length, P = periodSec * FPS, TIGHT = 100;
+  const score = new Float64Array(n), back = new Int32Array(n).fill(-1);
+  const lo = Math.round(P / 2), hi = Math.round(2 * P);
+  for (let t = 0; t < n; t++) {
+    let best = -Infinity, arg = -1;
+    for (let tau = t - hi; tau <= t - lo; tau++) {
+      if (tau < 0) continue;
+      const v = score[tau] - TIGHT * Math.log((t - tau) / P) ** 2;
+      if (v > best) { best = v; arg = tau; }
+    }
+    score[t] = o[t] + (arg >= 0 ? Math.max(0, best) : 0);
+    back[t] = arg >= 0 && best > 0 ? arg : -1;
+  }
+  const endLo = Math.max(0, Math.round(lastHit * FPS - P));
+  let t = endLo;
+  for (let i = endLo; i < Math.min(n, Math.round(lastHit * FPS + P)); i++) if (score[i] > score[t]) t = i;
+  const fr = [];
+  while (t >= 0) { fr.push(t); t = back[t]; }
+  let beats = fr.reverse().map((f) => f / FPS);
+  if (beats.length < 2) beats = [firstHit, firstHit + periodSec];
+  // 前後に拍を延長（最初の打点の前に余裕を持たせる）
+  const head = beats[1] - beats[0], tail = beats[beats.length - 1] - beats[beats.length - 2];
+  while (beats[0] > firstHit - 4 * head - 0.01) beats.unshift(beats[0] - head);
+  while (beats[beats.length - 1] < lastHit + 2 * tail) beats.push(beats[beats.length - 1] + tail);
+  return beats;
+}
 
-function noteXml(notes, dur, voice, stem, beam = "") {
-  const [typ, dot] = DUR[dur], dotX = dot ? "<dot/>" : "";
-  if (!notes) return `<note><rest/><duration>${dur}</duration><voice>${voice}</voice><type>${typ}</type>${dotX}</note>`;
-  return notes.map((n, j) => {
+// 時刻 → 拍位置（小数）
+function beatPos(beats, t) {
+  let lo = 0, hi = beats.length - 1;
+  if (t <= beats[0]) return (t - beats[0]) / (beats[1] - beats[0]);
+  if (t >= beats[hi]) return hi + (t - beats[hi]) / (beats[hi] - beats[hi - 1]);
+  while (hi - lo > 1) { const m = (lo + hi) >> 1; if (beats[m] <= t) lo = m; else hi = m; }
+  return lo + (t - beats[lo]) / (beats[lo + 1] - beats[lo]);
+}
+function beatTime(beats, p) {
+  const i = Math.max(0, Math.min(beats.length - 2, Math.floor(p)));
+  return beats[i] + (p - i) * (beats[i + 1] - beats[i]);
+}
+
+// 小節の頭を推定（キックが1・3拍、スネアが2・4拍に来やすい位置）
+function findDownbeat(beats, hits) {
+  const sc = [0, 0, 0, 0];
+  for (const h of hits) {
+    const p = beatPos(beats, h.t), b = Math.round(p);
+    if (Math.abs(p - b) > 0.125) continue;
+    for (let ph = 0; ph < 4; ph++) {
+      const r = (((b - ph) % 4) + 4) % 4;
+      if (h.lab === 35) sc[ph] += r === 0 ? 2 : r === 2 ? 1 : 0;
+      if (h.lab === 38) sc[ph] += r === 1 || r === 3 ? 1.5 : 0;
+      if (h.lab === 49) sc[ph] += r === 0 ? 1 : 0;
+    }
+  }
+  return sc.indexOf(Math.max(...sc));
+}
+
+// ---------- 6. 拍ごとの分割（16分 / 8分3連 / 16分6連）を選んで吸着 ----------
+function quantizeBeats(hits, beats, s0, useTriplets) {
+  const groups = new Map();
+  for (const h of hits) {
+    const p = beatPos(beats, h.t) - s0, b = Math.floor(p + 0.125);
+    if (b < 0) continue;
+    if (!groups.has(b)) groups.set(b, []);
+    groups.get(b).push({ ...h, fr: Math.max(0, p - b) });
+  }
+  const err = (g, s) => g.reduce((a, h) => a + Math.abs(h.fr * s - Math.round(h.fr * s)) / s, 0);
+  const out = new Map();
+  const cellOf = (b, sub) => {
+    if (!out.has(b)) out.set(b, { sub, cells: Array.from({ length: sub }, () => new Map()) });
+    return out.get(b);
+  };
+  const keys = [...groups.keys()].sort((a, b) => a - b);
+  for (const b of keys) {
+    const g = groups.get(b);
+    let sub = 4;
+    if (useTriplets) {
+      const e4 = err(g, 4), e3 = err(g, 3), e6 = err(g, 6);
+      if (e3 < e4 * 0.5 - 0.005) sub = 3;
+      if (e6 < Math.min(e4, e3) * 0.5 - 0.005) sub = 6;
+    }
+    const beat = out.has(b) ? out.get(b) : cellOf(b, sub);
+    if (beat.sub !== sub) { // 前の拍から繰り越された頭打ちだけがある場合は分割を差し替え
+      const carried = beat.cells[0]; out.delete(b);
+      const nb = cellOf(b, sub); carried.forEach((v, k) => nb.cells[0].set(k, v));
+    }
+    for (const h of g) {
+      const k = Math.round(h.fr * sub);
+      const target = k >= sub ? cellOf(b + 1, 4).cells[0] : out.get(b).cells[k];
+      const prev = target.get(h.lab);
+      target.set(h.lab, prev === undefined ? h.ghost : prev && h.ghost);
+    }
+  }
+  // シャッフル判定
+  const tripBeats = [...out.values()].filter((b) => b.sub === 3);
+  const swingLike = tripBeats.filter((b) => b.cells[1].size === 0);
+  out.shuffle = useTriplets && tripBeats.length >= 4 && swingLike.length >= tripBeats.length * 0.7 && tripBeats.length >= out.size * 0.4;
+  if (out.shuffle) for (const b of swingLike) {
+    b.sub = 4; b.cells = [b.cells[0], new Map(), b.cells[2], new Map()];
+  }
+  return out;
+}
+
+// ---------- 7. MusicXML 生成（divisions=12 / 3連・6連対応） ----------
+const DIV = 12;
+// 分割ごとに、セル数 → [音符の種類, 付点, 時間(divisions)]
+const NOTATION = {
+  4: { 1: ["16th", 0], 2: ["eighth", 0], 3: ["eighth", 1], 4: ["quarter", 0] },
+  3: { 1: ["eighth", 0], 2: ["quarter", 0] },
+  6: { 1: ["16th", 0], 2: ["eighth", 0], 3: ["eighth", 1], 4: ["quarter", 0] },
+};
+const TUPLET = { 3: [3, 2, "eighth"], 6: [6, 4, "16th"] };
+
+function noteEl({ notes, cells, sub, voice, beam, tuplet }) {
+  const [typ, dot] = NOTATION[sub][cells];
+  const dur = (DIV / sub) * cells;
+  const dotX = dot ? "<dot/>" : "";
+  const tm = TUPLET[sub] ? `<time-modification><actual-notes>${TUPLET[sub][0]}</actual-notes><normal-notes>${TUPLET[sub][1]}</normal-notes><normal-type>${TUPLET[sub][2]}</normal-type></time-modification>` : "";
+  const tup = tuplet ? `<notations><tuplet type="${tuplet}" bracket="${tuplet.endsWith("!") ? "yes" : "no"}" show-number="actual"/></notations>`.replace("!", "") : "";
+  const stem = voice === 1 ? "up" : "down";
+  if (!notes) return `<note><rest/><duration>${dur}</duration><voice>${voice}</voice><type>${typ}</type>${dotX}${tm}${tup}</note>`;
+  return notes.map(([n, ghost], j) => {
     const c = CLASSES[n];
+    const head = ghost ? `<notehead parentheses="yes">${c.head || "normal"}</notehead>` : c.head ? `<notehead>${c.head}</notehead>` : "";
     return `<note>${j ? "<chord/>" : ""}<unpitched><display-step>${c.step}</display-step><display-octave>${c.oct}</display-octave></unpitched>` +
-      `<duration>${dur}</duration><instrument id="P1-I${n}"/><voice>${voice}</voice><type>${typ}</type>${dotX}` +
-      `<stem>${stem}</stem>${c.head ? `<notehead>${c.head}</notehead>` : ""}${beam}</note>`;
+      `<duration>${dur}</duration><instrument id="P1-I${n}"/><voice>${voice}</voice><type${ghost ? ' size="cue"' : ""}>${typ}</type>${dotX}${tm}` +
+      `<stem>${stem}</stem>${head}${j ? "" : beam}${j ? "" : tup}</note>`;
   }).join("");
 }
 
-function voiceBeat(slots, start, voice) {
-  const stem = voice === 1 ? "up" : "down";
-  const cells = [];
-  for (let k = 0; k < SUB; k++) {
-    const s = slots.get(start + k);
-    const ns = s ? [...s].filter((n) => CLASSES[n].voice === voice) : [];
-    ns.sort((a, b) => CLASSES[a].oct - CLASSES[b].oct || CLASSES[a].step.localeCompare(CLASSES[b].step));
-    cells.push(ns);
-  }
-  if (!cells.some((c) => c.length)) return [noteXml(null, SUB, voice, stem)];
+// 1拍分の音符列（休符含む）を作る
+function beatItems(beat, voice) {
+  const { sub, cells } = beat;
+  const cell = (k) => [...cells[k]].filter(([n]) => CLASSES[n].voice === voice)
+    .sort(([a], [b]) => CLASSES[a].oct - CLASSES[b].oct || CLASSES[a].step.localeCompare(CLASSES[b].step));
+  const cs = Array.from({ length: sub }, (_, k) => cell(k));
+  if (!cs.some((c) => c.length)) return null;
   const items = [];
-  for (let k = 0; k < SUB;) {
-    let nxt = k + 1; while (nxt < SUB && !cells[nxt].length) nxt++;
-    items.push([cells[k].length ? cells[k] : null, nxt - k]); k = nxt;
+  const maxRep = (k) => Math.max(...Object.keys(NOTATION[sub]).map(Number).filter((v) => v <= k));
+  for (let k = 0; k < sub;) {
+    let nxt = k + 1; while (nxt < sub && !cs[nxt].length) nxt++;
+    let len = nxt - k, first = true;
+    while (len > 0) {
+      const r = maxRep(len);
+      items.push({ notes: first && cs[k].length ? cs[k] : null, cells: r, sub, voice });
+      len -= r; first = false;
+    }
+    k = nxt;
   }
-  const beams = items.map(() => "");
+  // 連桁
+  const beamable = (it) => it.notes && ["16th", "eighth"].includes(NOTATION[sub][it.cells][0]);
+  items.forEach((it) => (it.beam = ""));
   for (let i = 0; i < items.length;) {
-    let j = i; while (j < items.length && items[j][0] && items[j][1] < SUB) j++;
+    let j = i; while (j < items.length && beamable(items[j])) j++;
     if (j - i >= 2) for (let m = i; m < j; m++) {
       const st = m === i ? "begin" : m === j - 1 ? "end" : "continue";
-      let b = `<beam number="1">${st}</beam>`;
-      if (items[m][1] === 1) {
-        const p = m > i && items[m - 1][1] === 1, q = m < j - 1 && items[m + 1][1] === 1;
-        const st2 = p && q ? "continue" : p ? "end" : q ? "begin" : m === j - 1 ? "backward hook" : "forward hook";
-        b += `<beam number="2">${st2}</beam>`;
+      let bx = `<beam number="1">${st}</beam>`;
+      const is16 = (x) => NOTATION[sub][items[x].cells][0] === "16th";
+      if (is16(m)) {
+        const p = m > i && is16(m - 1), q = m < j - 1 && is16(m + 1);
+        bx += `<beam number="2">${p && q ? "continue" : p ? "end" : q ? "begin" : m === j - 1 ? "backward hook" : "forward hook"}</beam>`;
       }
-      beams[m] = b;
+      items[m].beam = bx;
     }
     i = Math.max(j, i + 1);
   }
-  return items.map(([n, d], m) => noteXml(n, d, voice, stem, beams[m]));
+  if (TUPLET[sub]) {
+    const allBeamed = items.every((it) => it.beam);
+    items[0].tuplet = "start" + (allBeamed ? "" : "!"); items[items.length - 1].tuplet = "stop" + (allBeamed ? "" : "!");
+  }
+  return items;
+}
+
+const restEl = (dur, voice, typ, measure = false) =>
+  `<note><rest${measure ? ' measure="yes"' : ""}/><duration>${dur}</duration><voice>${voice}</voice>${measure ? "" : `<type>${typ}</type>`}</note>`;
+
+function measureVoice(beats, m, voice) {
+  const per = beats.slice(m * 4, m * 4 + 4).map((b) => (b ? beatItems(b, voice) : null));
+  if (per.every((x) => !x)) return restEl(DIV * 4, voice, "whole", true);
+  let xml = "";
+  for (let q = 0; q < 4; q++) {
+    if (!per[q] && q % 2 === 0 && !per[q + 1]) { xml += restEl(DIV * 2, voice, "half"); q++; continue; }
+    xml += per[q] ? per[q].map(noteEl).join("") : restEl(DIV, voice, "quarter");
+  }
+  return xml;
 }
 
 const esc = (s) => s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 
-function buildXml(slots, bpm, title) {
-  const perBar = SUB * 4, last = Math.max(0, ...slots.keys());
-  const nBars = Math.floor(last / perBar) + 1;
+function buildXml(beatMap, bpm, title) {
+  const shuffleDir = beatMap.shuffle ? `<direction placement="above"><direction-type><words font-weight="bold">Shuffle</words></direction-type><offset>${DIV * 2}</offset></direction>` : "";
+  const last = Math.max(0, ...beatMap.keys());
+  const nBars = Math.floor(last / 4) + 1;
+  const beats = Array.from({ length: nBars * 4 }, (_, i) => beatMap.get(i) || null);
   const insts = Object.entries(CLASSES).map(([n, c]) => `<score-instrument id="P1-I${n}"><instrument-name>${c.name}</instrument-name></score-instrument>`).join("");
   const midi = Object.keys(CLASSES).map((n) => `<midi-instrument id="P1-I${n}"><midi-channel>10</midi-channel><midi-unpitched>${+n + 1}</midi-unpitched></midi-instrument>`).join("");
   let bars = "";
-  for (let b = 0; b < nBars; b++) {
-    let body = b === 0
-      ? `<attributes><divisions>4</divisions><key><fifths>0</fifths></key><time><beats>4</beats><beat-type>4</beat-type></time><clef><sign>percussion</sign></clef></attributes>` +
+  for (let m = 0; m < nBars; m++) {
+    let body = m === 0
+      ? `<attributes><divisions>${DIV}</divisions><key><fifths>0</fifths></key><time><beats>4</beats><beat-type>4</beat-type></time><clef><sign>percussion</sign></clef><staff-details><staff-lines>5</staff-lines></staff-details></attributes>` +
         `<direction placement="above"><direction-type><metronome><beat-unit>quarter</beat-unit><per-minute>${bpm}</per-minute></metronome></direction-type><sound tempo="${bpm}"/></direction>`
       : "";
-    for (const v of [1, 2]) {
-      if (v === 2) body += `<backup><duration>${perBar}</duration></backup>`;
-      for (let beat = 0; beat < 4; beat++) body += voiceBeat(slots, b * perBar + beat * SUB, v).join("");
-    }
-    bars += `<measure number="${b + 1}">${body}</measure>`;
+    if (m === 0 && shuffleDir) body += shuffleDir;
+    body += measureVoice(beats, m, 1) + `<backup><duration>${DIV * 4}</duration></backup>` + measureVoice(beats, m, 2);
+    bars += `<measure number="${m + 1}">${body}</measure>`;
   }
   return `<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE score-partwise PUBLIC "-//Recordare//DTD MusicXML 4.0 Partwise//EN" "http://www.musicxml.org/dtds/partwise.dtd">\n` +
     `<score-partwise version="4.0"><work><work-title>${esc(title)}</work-title></work><part-list><score-part id="P1"><part-name>Drums</part-name>${insts}${midi}</score-part></part-list><part id="P1">${bars}</part></score-partwise>`;
 }
 
-// ---------- 7. MIDI 書き出し ----------
+// ---------- 8. MIDI 書き出し ----------
 function buildMidi(events, bpm) {
   const TPQ = 480, secToTick = (s) => Math.round((s * bpm * TPQ) / 60);
   const ev = [];
-  events.forEach(([t, n]) => { ev.push([secToTick(t), 0x99, n, 100]); ev.push([secToTick(t) + 60, 0x89, n, 0]); });
+  events.forEach(([t, n, vel]) => { ev.push([secToTick(t), 0x99, n, vel || 100]); ev.push([secToTick(t) + 60, 0x89, n, 0]); });
   ev.sort((a, b) => a[0] - b[0] || (a[1] === 0x89 ? -1 : 1));
   const vlq = (v) => { const o = [v & 0x7f]; while ((v >>= 7)) o.unshift((v & 0x7f) | 0x80); return o; };
   const tempo = Math.round(60000000 / bpm);
@@ -282,26 +421,39 @@ async function render() {
   const sens = +$("sens").value, shift = +$("shift").value;
   $("sensVal").textContent = sens.toFixed(1);
   const hits = detectHits(sens);
-  const total = Object.values(hits).reduce((a, v) => a + v.length, 0);
-  if (!total) { status("打点が検出されませんでした。感度を上げてみてください。"); return; }
-  if (!state.autoBpm) { state.autoBpm = estimateTempo(hits); $("bpm").value = Math.round(state.autoBpm.bpm); }
-  const bpm = +$("bpm").value || state.autoBpm.bpm;
-  const { slots, step, start } = quantize(hits, bpm, state.autoBpm.offset, shift);
-  state.xml = buildXml(slots, Math.round(bpm), state.title);
-  state.midiEvents = [...slots].flatMap(([i, ns]) => [...ns].map((n) => [i * step, n]));
+  if (!hits.length) { status("打点が検出されませんでした。感度を上げてみてください。"); return; }
+  if (!state.period) { state.period = estimateTempo(hits); $("bpm").value = Math.round(60 / state.period); }
+  const period = 60 / (+$("bpm").value || 60 / state.period);
+  const beats = trackBeats(period, hits[0].t, hits[hits.length - 1].t);
+  const firstBeat = Math.floor(beatPos(beats, hits[0].t) + 0.125);
+  const ph = (((findDownbeat(beats, hits) + shift) % 4) + 4) % 4;
+  let s0 = firstBeat - ((((firstBeat - ph) % 4) + 4) % 4);
+  s0 = Math.max(0, s0);
+  const beatMap = quantizeBeats(hits, beats, s0, $("trip").checked);
+  const bpm = Math.round(60 / ((beats[beats.length - 1] - beats[0]) / (beats.length - 1)));
+  state.xml = buildXml(beatMap, bpm, state.title);
   state.bpm = bpm;
-  const counts = LABELS.filter((l) => hits[l].length).map((l) => `${CLASSES[l].name} ${hits[l].length}`).join(" / ");
-  $("summary").textContent = `BPM ${Math.round(bpm)}・検出 ${total}（${counts}）`;
+  state.midiEvents = [];
+  for (const [b, { sub, cells }] of beatMap) cells.forEach((cell, k) => cell.forEach((g, n) => state.midiEvents.push([beatTime(beats, s0 + b + k / sub) - beatTime(beats, s0), n, g ? 45 : 100])));
+  const cnt = {}; hits.forEach((h) => (cnt[h.lab] = (cnt[h.lab] || 0) + 1));
+  const trip = [...beatMap.values()].filter((b) => b.sub !== 4).length;
+  const ghost = hits.filter((h) => h.ghost).length;
+  $("summary").textContent = `BPM ${bpm}・検出 ${hits.length}（${LABELS.filter((l) => cnt[l]).map((l) => `${CLASSES[l].name} ${cnt[l]}`).join(" / ")}）` +
+    (beatMap.shuffle ? "・シャッフル" : trip ? `・連符 ${trip}拍` : "") + (ghost ? `・ゴースト ${ghost}` : "");
   $("result").hidden = false;
-  if (!osmd) osmd = new opensheetmusicdisplay.OpenSheetMusicDisplay("score", { autoResize: true, drawTitle: false, autoBeam: true });
+  if (!osmd) {
+    osmd = new opensheetmusicdisplay.OpenSheetMusicDisplay("score", { autoResize: true, drawTitle: false, drawPartNames: false, autoBeam: false });
+    osmd.EngravingRules.RenderXMeasuresPerLineAkaSystem = 4;
+    osmd.zoom = 0.85;
+  }
   await osmd.load(state.xml); osmd.render();
-  status("完了しました。BPMや感度を変えると譜面がすぐ更新されます。");
+  status("完了しました。BPM・感度・小節の頭を変えると譜面がすぐ更新されます。");
 }
 
 async function handleFile(file) {
   try {
     $("result").hidden = true;
-    state.title = file.name.replace(/\.[^.]+$/, ""); state.autoBpm = null;
+    state.title = file.name.replace(/\.[^.]+$/, ""); state.period = null;
     $("shift").value = 0;
     status("準備中…（初回はAIモデルを読み込みます）");
     if (!filterbank) filterbank = await (await fetch("filterbank.json")).json();
@@ -309,7 +461,7 @@ async function handleFile(file) {
     status("音声を読み込み中…"); await tick();
     const y = await decode(file);
     const sp = await spectrogram(y);
-    state.act = await infer(sp); state.nFrames = sp.T;
+    state.act = await infer(sp); state.nFrames = sp.T; state.energy = sp.energy;
     await render();
   } catch (e) {
     console.error(e); status("エラー: " + (e.message || e) + "（wav / mp3 などの音声ファイルをお試しください）");
@@ -321,7 +473,7 @@ const drop = $("drop");
 drop.addEventListener("dragover", (e) => { e.preventDefault(); drop.classList.add("over"); });
 drop.addEventListener("dragleave", () => drop.classList.remove("over"));
 drop.addEventListener("drop", (e) => { e.preventDefault(); drop.classList.remove("over"); e.dataTransfer.files[0] && handleFile(e.dataTransfer.files[0]); });
-["sens", "bpm", "shift"].forEach((id) => $(id).addEventListener("change", render));
+["sens", "bpm", "shift", "trip"].forEach((id) => $(id).addEventListener("change", render));
 $("sens").addEventListener("input", () => ($("sensVal").textContent = (+$("sens").value).toFixed(1)));
 $("half").addEventListener("click", () => { $("bpm").value = Math.round(+$("bpm").value / 2); render(); });
 $("double").addEventListener("click", () => { $("bpm").value = Math.round(+$("bpm").value * 2); render(); });
