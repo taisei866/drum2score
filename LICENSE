@@ -3,3 +3,5 @@ Licensed under CC BY-NC-SA 4.0: https://creativecommons.org/licenses/by-nc-sa/4.
 
 model.onnx is derived from ADTOF by M. Zehren, M. Alunno and P. Bientinesi (CC BY-NC-SA 4.0),
 via the PyTorch port https://github.com/xavriley/ADTOF-pytorch
+
+Training data for model.onnx: MDB Drums (C. Southall, C.-W. Wu, A. Lerch, J. Hockman, "MDB Drums - An Annotated Subset of MedleyDB for Automatic Drum Transcription", ISMIR 2017 LBD), CC BY-NC-SA 4.0.

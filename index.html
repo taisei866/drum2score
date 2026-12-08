@@ -55,12 +55,12 @@
       <button id="dlMidi" type="button">MIDI</button>
     </div>
     <div id="score"></div>
-    <p class="legend">1間目（棒が下）＝キック ／ 3間目＝スネア（カッコ付きはゴーストノート）／ 4間目＝タム ／ ×（上）＝ハイハット ／ ×（加線）＝シンバル。MusicXMLは MuseScore（無料）で開いて手直しできます。</p>
+    <p class="legend">譜面の見方：1間目（棒が下）＝キック ／ 3間目＝スネア（小さい音符はゴーストノート）／ 4線・4間目・2線＝ハイ／ミッド／フロアタム ／ 5線上の×＝ハイハット（⊗はオープン）／ 5線の×＝ライド ／ 加線の×＝クラッシュ。MusicXMLは MuseScore（無料）で開いて手直しできます。</p>
   </section>
 
   <footer>
-    判定できるのはキック・スネア・タム・ハイハット・シンバルの5種類、4/4拍子で、16分音符・8分3連・16分6連に対応しています。<br>
-    使用モデル：ADTOF（M. Zehren, M. Alunno, P. Bientinesi）の <a href="https://github.com/xavriley/ADTOF-pytorch">PyTorch移植版</a> をONNXに変換して使用。
+    キック／スネア（ゴースト）／タム3種／ハイハット（オープン・クローズ）／ライド／クラッシュを判別し、4/4拍子の16分音符・8分3連・16分6連・シャッフルに対応しています。<br>実在のドラム録音23曲（ロック・ジャズ・ファンク・レゲエ等）で評価した譜面の一致度（F値）は、ドラム単体で約0.89、バンド音源で約0.80です（間違いはMuseScoreで手直ししてください）。<br>
+    使用モデル：ADTOF（M. Zehren, M. Alunno, P. Bientinesi）の <a href="https://github.com/xavriley/ADTOF-pytorch">PyTorch移植版</a> をMDB Drumsで追加学習しONNXに変換して使用。
     元モデルは <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/">CC BY-NC-SA 4.0</a>（非商用）で提供されています。
   </footer>
 </main>
