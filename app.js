@@ -27,7 +27,7 @@ const SUBCLS = {"ohh":{"mu":[-0.424059,0.640425,0.901458,1.10981,-0.774768,0.574
 
 const $ = (id) => document.getElementById(id);
 const state = { act: null, nFrames: 0, energy: null, title: "", period: null, xml: null, midiEvents: null };
-let session = null, filterbank = null, osmd = null;
+let sessions = null, filterbank = null, osmd = null;  // 2つのモデル（学習の乱数違い）の平均で推論
 
 function status(msg) { $("status").textContent = msg; }
 const tick = () => new Promise((r) => setTimeout(r, 0));
@@ -101,8 +101,11 @@ async function infer({ spec, T, nb }) {
   for (let s = 0; s < T; s += CH) {
     const a = Math.max(0, s - OV), b = Math.min(T, s + CH + OV);
     const input = new ort.Tensor("float32", spec.subarray(a * nb, b * nb), [1, b - a, nb, 1]);
-    const out = (await session.run({ spec: input })).act.data;
-    for (let t = s; t < Math.min(T, s + CH); t++) for (let c = 0; c < NCH; c++) act[t * NCH + c] = out[(t - a) * NCH + c];
+    const outs = [];
+    for (const ss of sessions) outs.push((await ss.run({ spec: input })).act.data);
+    for (let t = s; t < Math.min(T, s + CH); t++) for (let c = 0; c < NCH; c++) {
+      let v = 0; for (const o of outs) v += o[(t - a) * NCH + c]; act[t * NCH + c] = v / outs.length;
+    }
     status(`AIで打点を検出中… ${Math.round((Math.min(T, s + CH) / T) * 100)}%`); await tick();
   }
   return act;
@@ -554,7 +557,7 @@ async function handleFile(file) {
     $("shift").value = 0;
     status("準備中…（初回はAIモデルを読み込みます）");
     if (!filterbank) filterbank = await (await fetch("filterbank.json")).json();
-    if (!session) session = await ort.InferenceSession.create("model.onnx", { executionProviders: ["wasm"] });
+    if (!sessions) sessions = await Promise.all(["model.onnx", "model2.onnx"].map((f) => ort.InferenceSession.create(f, { executionProviders: ["wasm"] })));
     status("音声を読み込み中…"); await tick();
     const y = await decode(file);
     const sp = await spectrogram(y);
